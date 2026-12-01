@@ -4,9 +4,9 @@ import { S } from '../editor/state.mjs';
 import { openSeq, openServerFile } from '../editor/document.mjs';
 import { flushPending } from '../editor/edits.mjs';
 import { isDirty } from '../editor/history.mjs';
-import { contentForSave } from '../editor/live-document.mjs';
 import { api, postJSON } from './api.mjs';
-import { download } from './save.mjs';
+import { keepMine } from './live-sync.mjs';
+import { backupPref } from './backup-pref.mjs';
 import { clearDraft, draftKey } from './drafts.mjs';
 import { t } from '../shared/lang.mjs';
 import { toast } from '../shared/toast.mjs';
@@ -40,15 +40,18 @@ export async function openVersionHistory() {
   async function restore(backup) {
     if (!visible() || S.saving || restoring) return;
     flushPending();
-    if (isDirty() && !confirm(t('version_history_confirm'))) return;
-    // As when taking the agent's version: a copy of the unsaved edits is downloaded first.
-    if (isDirty()) download(contentForSave().content, src.name);
+    if (isDirty() && !confirm(t(backupPref() === false ? 'version_history_confirm_nobak' : 'version_history_confirm'))) return;
+    // As when taking the agent's version: the unsaved edits are kept as a backup first (not with
+    // backups off: the confirm said they are dropped). Nothing downloads unless that fails.
+    const keep = isDirty() && backupPref() !== false;
     const token = S.loadToken;
     restoring = S.saving = true;
     controls(true);
     hooks.updateChrome();
     try {
-      await postJSON('/api/restore', { path: src.path, name: backup.name, rev: src.rev });
+      const note = keep ? await keepMine(src) : '';
+      if (!current()) return;
+      await postJSON('/api/restore', { path: src.path, name: backup.name, rev: src.rev, backup: backupPref() !== false });
       if (!current()) return;
       await clearDraft(draftKey(src));
       if (!current()) return;
@@ -57,7 +60,7 @@ export async function openVersionHistory() {
       const reloadSeq = openSeq + 1;
       const ready = () => {
         if (openSeq === reloadSeq && S.source?.kind === 'server' && S.source.path === src.path)
-          toast(t('version_history_restored').replace('{time}', backup.time));
+          toast(t('version_history_restored').replace('{time}', backup.time) + note, { ms: note ? 7000 : 2600 });
       };
       S.afterReady = ready;
       if (!await openServerFile(src.path, { force: true }) && S.afterReady === ready) S.afterReady = null;
@@ -72,14 +75,14 @@ export async function openVersionHistory() {
   try {
     const data = await api(`/api/backups?path=${encodeURIComponent(src.path)}`);
     if (!visible()) return;
-    status.textContent = t('version_history_empty');
+    status.textContent = t(backupPref() === false ? 'version_history_empty_nobak' : 'version_history_empty');
     status.hidden = data.backups.length > 0;
     for (const backup of data.backups) {
       const row = document.createElement('div');
       row.className = 'history-row';
       const time = document.createElement('span');
       time.className = 'history-time';
-      time.textContent = backup.time;
+      time.textContent = backup.time + (backup.mine ? ' · ' + t('version_history_mine') : '');
       const size = document.createElement('span');
       size.className = 'history-size';
       size.textContent = `${(backup.size / 1024).toFixed(1)} KB`;

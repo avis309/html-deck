@@ -9,12 +9,23 @@ import { postJSON } from './api.mjs';
 import { toast } from '../shared/toast.mjs';
 import { hooks } from '../shared/hooks.mjs';
 import { isDirty, topSeq } from '../editor/history.mjs';
+import { askBackup, backupPref } from './backup-pref.mjs';
 
 // ================================================================ save / download
 export async function save({ force = false, rewriteOk = false } = {}) {
   if (!S.model || S.saving) return;
   flushPending();
   if (!isDirty() && !force) return toast('No changes to save');
+  // A workspace file: keep a backup of the old version? Asked once (not over a presentation).
+  let backup = true;
+  if (S.source.kind === 'server') {
+    backup = backupPref();
+    if (backup === null) {
+      if (S.present || S.presenting) backup = true;
+      else if ((backup = await askBackup()) === null || S.saving) return;
+      flushPending();
+    }
+  }
   const { content, minimal } = contentForSave();
   // Ask before rewriting a file whose edits could not be patched in place (an upload only
   // downloads a new copy, so there is nothing to protect).
@@ -34,12 +45,12 @@ export async function save({ force = false, rewriteOk = false } = {}) {
   hooks.updateChrome();
   try {
     if (src.kind === 'server') {
-      const res = await postJSON('/api/save', { path: src.path, content, mtime_ns: src.mtime, rev: src.rev, force });
+      const res = await postJSON('/api/save', { path: src.path, content, mtime_ns: src.mtime, rev: src.rev, force, backup });
       src.mtime = res.mtime_ns;
       src.rev = res.rev;
       $('#disk-stale').hidden = true;   // the agent's version was overwritten on purpose
       if (token !== S.loadToken) return;
-      toast(`Saved ${res.file} · ${fmtSize(res.bytes_written)} · backup: ${res.backup.split('/').pop()}`);
+      toast(`Saved ${res.file} · ${fmtSize(res.bytes_written)}` + (res.backup ? ` · backup: ${res.backup.split('/').pop()}` : ''));
     } else if (src.kind === 'handle') {
       // No server mtime here: compare the file on disk with the text we opened or last saved.
       if (!force && textHash(await (await src.handle.getFile()).text()) !== S.diskHash) {

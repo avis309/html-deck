@@ -3,7 +3,7 @@
 // scroll, zoom and selection; with unsaved edits it asks (#modal-disk) and never drops either
 // side silently. A change of the notes sidecar only refreshes the feedback list.
 import { $ } from '../core/utils.mjs';
-import { withKey } from './api.mjs';
+import { postJSON, withKey } from './api.mjs';
 import { S, el } from '../editor/state.mjs';
 import { openSeq, openServerFile } from '../editor/document.mjs';
 import { flushPending } from '../editor/edits.mjs';
@@ -13,6 +13,7 @@ import { select, showSlide } from '../editor/selection.mjs';
 import { refreshAgentNotes } from '../features/feedback/notes.mjs';
 import { clearDraft } from './drafts.mjs';
 import { download } from './save.mjs';
+import { backupPref } from './backup-pref.mjs';
 import { hooks } from '../shared/hooks.mjs';
 import { t } from '../shared/lang.mjs';
 import { toast } from '../shared/toast.mjs';
@@ -76,9 +77,9 @@ function settle() {
   if (!isDirty()) { pending = null; reload(p.src); return; }
   askAboutDisk(p);
 }
-async function reload(src) {
+async function reload(src, note = '') {
   const view = viewState();
-  S.afterReady = () => { restoreView(view); toast(t('disk_reloaded')); };
+  S.afterReady = () => { restoreView(view); toast(t('disk_reloaded') + note, { ms: note ? 7000 : 2600 }); };
   if (!await openServerFile(src.path, { force: true })) S.afterReady = null;
 }
 function askAboutDisk(p) {
@@ -97,12 +98,25 @@ function askAboutDisk(p) {
       $('#disk-stale').onclick = () => { pending = p; askAboutDisk(p); };
       return;
     }
-    // Take the agent's version: a copy of this one is downloaded first, nothing is lost.
-    download(contentForSave().content, p.src.name);
+    // Take the agent's version: this one is kept as a backup beside the file first, nothing is
+    // lost and nothing is downloaded. Only if that fails does it download, as the last resort.
+    // With backups turned off it is dropped, as the dialog says ("Download my version" keeps it).
     pending = null;
-    clearDraft();
-    reload(p.src);
+    if (backupPref() === false) { clearDraft(); reload(p.src); return; }
+    keepMine(p.src).then(note => { clearDraft(); reload(p.src, note); });
   };
+}
+// Keeps the editor's unsaved text as a .mine.bak beside the file (listed in Version history);
+// downloads it only if that fails. Returns a note for the toast that follows.
+export async function keepMine(src) {
+  const { content } = contentForSave();
+  try {
+    const res = await postJSON('/api/keep-copy', { path: src.path, content });
+    return ' · ' + t('disk_kept').replace('{file}', res.backup);
+  } catch (e) {
+    download(content, src.name);
+    return ' · ' + t('disk_kept_failed') + ' ' + e.message;
+  }
 }
 
 function viewState() {

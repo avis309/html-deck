@@ -83,7 +83,7 @@ htmldeck --root <folder> --port 6789 --no-browser
 ```
 
 It runs on your computer (`127.0.0.1`), opened by the link it prints: that link carries a key
-for the run, so other programs on the machine cannot use the editor. **Save** keeps a backup of each version in `.htmldeck_bak/`.
+for the run, so other programs on the machine cannot use the editor. **Save** keeps a backup of each version in `.htmldeck_bak/` (asked on the first save; change it in the menu next to Save). That menu also has **Copy Path to Share**: the file's full path, ready to paste.
 **Save ▾** also gives you a copy to share: one HTML file with its images, styles and fonts built in,
 or a PDF. The editor starts in your browser's language; change it from the language menu.
 
