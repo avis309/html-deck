@@ -36,7 +36,7 @@ export async function openServerFile(path, { force = false } = {}) {
   try {
     const data = await api(`/api/load?path=${encodeURIComponent(path)}`);
     if (seq !== openSeq) return false;
-    if (!await openDocument(data.content, { kind: 'server', path: data.path, name: data.filename, mtime: data.mtime_ns, rev: data.rev, size: data.size })) return false;
+    if (!await openDocument(data.content, { kind: 'server', path: data.path, absPath: data.abs_path, name: data.filename, mtime: data.mtime_ns, rev: data.rev, size: data.size })) return false;
     try { localStorage.setItem(LAST_FILE_KEY, data.path); } catch {}
     return true;
   } catch (e) {

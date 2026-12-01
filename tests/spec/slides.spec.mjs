@@ -41,6 +41,8 @@ function signedIn(browser) {
   browser.newContext = async (...a) => {
     const ctx = await newContext(...a);
     await ctx.addInitScript(keys => { if (keys[location.origin]) try { localStorage.setItem('htmldeck_session_key', keys[location.origin]); } catch {} }, Object.fromEntries(SESSIONS));
+    // Saves keep backups, as chosen once in the first-save dialog.
+    await ctx.addInitScript(() => { try { localStorage.setItem('htmldeck_backups', '1'); } catch {} });
     return ctx;
   };
   browser.anonymousContext = newContext;

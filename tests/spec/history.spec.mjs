@@ -21,8 +21,8 @@ class Node {
 function setup() {
   const ids = Object.fromEntries(['modal-history', 'history-list', 'history-status', 'history-close', 'history-file', 'btn-export', 'pop-export'].map(id => ['#' + id, new Node()]));
   const S = { source: { kind: 'server', path: 'deck.html', rev: 'current' }, saving: false, loadToken: 1 };
-  const calls = [], toasts = [], cleared = [], loads = [], downloads = [];
-  let dirty = false, confirmOK = true, response = { backups: [{ name: 'backup.html', time: '2026-10-10 12:00:00', size: 2048 }] }, postError = null, postWait = null;
+  const calls = [], toasts = [], cleared = [], loads = [], downloads = [], kept = [];
+  let backups = true, dirty = false, confirmOK = true, response = { backups: [{ name: 'backup.html', time: '2026-10-10 12:00:00', size: 2048 }] }, postError = null, postWait = null;
   const ctx = vm.createContext({
     S, $: id => ids[id], openSeq: 1,
     document: { createElement: tag => Object.assign(new Node(), { tagName: tag }) },
@@ -30,6 +30,7 @@ function setup() {
     flushPending: () => calls.push('flush'), isDirty: () => dirty,
     confirm: () => confirmOK,
     contentForSave: () => ({ content: '<p>unsaved</p>' }), download: (content, name) => downloads.push({ content, name }),
+    keepMine: async src => { kept.push(src.path); return ' · kept'; }, backupPref: () => backups,
     api: async url => { calls.push(url); return response; },
     postJSON: async (url, body) => { calls.push({ url, body }); if (postWait) await postWait; if (postError) throw postError; return { rev: 'restored' }; },
     openServerFile: async (path, options) => { ctx.openSeq++; loads.push({ path, options }); S.source = { ...S.source, rev: 'restored' }; return true; },
@@ -37,7 +38,8 @@ function setup() {
     hooks: { updateChrome() {} },
   });
   vm.runInContext(code, ctx);
-  return { ctx, S, ids, calls, toasts, cleared, loads, downloads,
+  return { ctx, S, ids, calls, toasts, cleared, loads, downloads, kept,
+    backups: value => { backups = value; },
     dirty: value => { dirty = value; }, confirmOK: value => { confirmOK = value; },
     response: value => { response = value; }, postError: value => { postError = value; }, postWait: value => { postWait = value; },
     button: () => ids['#history-list'].querySelectorAll()[0],
@@ -75,11 +77,28 @@ function setup() {
   assert.equal(h.downloads.length, 0);   // cancelled: nothing downloaded
 }
 {
-  // Confirmed with unsaved edits: a copy of them is downloaded before the restore.
+  // Confirmed with unsaved edits: they are kept as a backup before the restore, nothing downloads.
   const h = setup(); h.dirty(true);
   await h.ctx.openVersionHistory(); await h.button().onclick();
-  assert.deepEqual(h.downloads, [{ content: '<p>unsaved</p>', name: undefined }]);
+  assert.deepEqual(h.kept, ['deck.html']); assert.equal(h.downloads.length, 0);
   assert.equal(h.loads.length, 1);
+  assert.equal(h.calls.find(c => c.url === '/api/restore').body.backup, true);
+  h.ready();
+  assert.ok(h.toasts.at(-1).text.endsWith(' · kept'), 'the restore toast names the kept copy');
+}
+{
+  // Backups off: the edits are dropped as the confirm said, nothing kept or downloaded.
+  const h = setup(); h.dirty(true); h.backups(false);
+  await h.ctx.openVersionHistory(); await h.button().onclick();
+  assert.equal(h.kept.length, 0); assert.equal(h.downloads.length, 0);
+  assert.equal(h.calls.find(c => c.url === '/api/restore').body.backup, false);
+  assert.equal(h.loads.length, 1);
+}
+{
+  // A kept unsaved version is marked in the list.
+  const h = setup(); h.response({ backups: [{ name: 'deck.html.x.mine.bak', time: '2026-10-10 12:00:00', size: 1024, mine: true }] });
+  await h.ctx.openVersionHistory();
+  assert.ok(h.ids['#history-list'].children[0].children.some(n => n.textContent?.includes(I18N.en.version_history_mine)));
 }
 {
   const h = setup(); h.dirty(true); h.postError(Object.assign(new Error('file changed on disk'), { status: 409 }));

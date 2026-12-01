@@ -15,7 +15,9 @@ machine cannot call it either:
 - ``GET  /api/watch``     server-sent events when the document or its notes change on disk
 - ``POST /api/preview``   stage the editor's render of a document next to its source,
   so relative assets and the page's own scripts resolve exactly as they do on disk
-- ``POST /api/save``      atomic write with a timestamped backup
+- ``POST /api/save``      atomic write with a timestamped backup (``"backup": false`` skips it)
+- ``POST /api/keep-copy`` the editor's unsaved text kept as a backup of its own kind (``.mine.bak``,
+                          before an agent's or an older version replaces it: nothing downloads)
 - ``GET  /api/backups``   the kept backups of a document (newest first)
 - ``POST /api/restore``   write one of them back, as a save (backs up the current version first)
 - ``POST /api/export``    the editor's text as one self-contained file (images, styles, scripts
@@ -89,6 +91,7 @@ LIST_SKIP_PARTS = {"tmp", "node_modules", "venv", "__pycache__", "site-packages"
 LIST_MAX_FILES = 5000   # a huge folder opened as the workspace must not stall the file list
 BACKUP_DIR_NAME = ".htmldeck_bak"
 BACKUPS_KEPT = 5
+KEPT_COPIES = 10   # unsaved versions kept on taking an agent's version (their own rotation)
 SAVE_LOCK = threading.Lock()
 NOTES_DIR_NAME = ".htmldeck_notes"
 NOTE_FIELDS = {"id": str, "note": str, "status": str, "created": str, "selector": str, "tag": str, "text": str}
@@ -194,6 +197,8 @@ def load_html(target: Path, root: Path) -> dict:
         raise EditorError(415, "File is not UTF-8") from exc
     return {
         "path": display_path(target, root),
+        # The file's full path in the OS's own form (C:\… on Windows), for "Copy path".
+        "abs_path": str(target),
         "filename": target.name,
         "size": len(raw),
         "mtime_ns": str(st.st_mtime_ns),
@@ -301,22 +306,30 @@ class _Sidecar:
             pass
 
 
-def _backup(target: Path, stamp: str) -> Path:
+def _backup(target: Path, stamp: str, data: bytes | None = None) -> Path:
+    """A copy of the file as it is on disk, or of ``data`` (text that never reached the file).
+
+    The two rotate apart (``.bak`` / ``.mine.bak``): saves never push out an unsaved version."""
+    mine = data is not None
+    kind, kept = (".mine.bak", KEPT_COPIES) if mine else (".bak", BACKUPS_KEPT)
     with _Sidecar(target, BACKUP_DIR_NAME, create=True) as side:
-        name = f"{target.name}.{stamp}.bak"
+        name = f"{target.name}.{stamp}{kind}"
         st = target.stat()
         # Created with the document's permissions (a private document keeps a private backup).
         with open(target, "rb") as src, os.fdopen(side.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, st.st_mode & 0o777), "wb") as dst:
-            shutil.copyfileobj(src, dst)
+            if data is None:
+                shutil.copyfileobj(src, dst)
+            else:
+                dst.write(data)
             dst.flush()
             if hasattr(os, "fchmod"):
                 os.fchmod(dst.fileno(), st.st_mode & 0o777)
-            if os.utime in os.supports_fd:
+            if data is None and os.utime in os.supports_fd:
                 os.utime(dst.fileno(), ns=(st.st_atime_ns, st.st_mtime_ns))
-        if os.utime not in os.supports_fd:
+        if data is None and os.utime not in os.supports_fd:
             os.utime(side.path / name, ns=(st.st_atime_ns, st.st_mtime_ns))
-        old = sorted((n for n in side.names() if _backup_key(target, n)), key=lambda n: _backup_key(target, n))
-        for stale in old[:-BACKUPS_KEPT]:
+        old = sorted((n for n in side.names() if _backup_key(target, n, mine)), key=lambda n: _backup_key(target, n, mine))
+        for stale in old[:-kept]:
             side.unlink(stale)
         return side.path / name
 
@@ -324,14 +337,15 @@ def _backup(target: Path, stamp: str) -> Path:
 _BACKUP_STAMP = re.compile(r"(\d{8}-\d{6})-(\d{1,9})(Z?)")
 
 
-def _backup_key(target: Path, name: str) -> tuple | None:
-    """Order of a backup of `target` by its stamp (None: not one of its backups). Stamps are UTC
-    (marked Z: no hour repeats when the clocks go back). Names before 0.1.12 (local time, 6
-    meaningless digits) were all made before any Z one, so they all count as older."""
-    prefix = f"{target.name}."
-    if not (name.startswith(prefix) and name.endswith(".bak")):
+def _backup_key(target: Path, name: str, mine: bool = False) -> tuple | None:
+    """Order of a backup of `target` by its stamp (None: not one of its backups of that kind:
+    saved versions ``.bak``, or unsaved editor text kept with ``mine`` as ``.mine.bak``). Stamps
+    are UTC (marked Z: no hour repeats when the clocks go back). Names before 0.1.12 (local time,
+    6 meaningless digits) were all made before any Z one, so they all count as older."""
+    prefix, suffix = f"{target.name}.", ".mine.bak" if mine else ".bak"
+    if not (name.startswith(prefix) and name.endswith(suffix)):
         return None
-    m = _BACKUP_STAMP.fullmatch(name[len(prefix):-len(".bak")])
+    m = _BACKUP_STAMP.fullmatch(name[len(prefix):-len(suffix)])
     if not m:
         return None
     return bool(m[3]), m[1], len(m[2]) == 9, int(m[2])
@@ -352,7 +366,8 @@ def list_backups(target: Path, root: Path) -> dict:
     with SAVE_LOCK, _Sidecar(target, BACKUP_DIR_NAME, create=False) as side:
         if not side.absent:
             for name in side.names():
-                key = _backup_key(target, name)
+                mine = _backup_key(target, name, True) is not None
+                key = _backup_key(target, name, mine)
                 if key is None:
                     continue
                 try:
@@ -362,17 +377,19 @@ def list_backups(target: Path, root: Path) -> dict:
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 # A backup keeps the mtime of the version it holds: when that version was saved
-                # (the name's stamp is when it was replaced, used only for the order).
+                # (the name's stamp is when it was replaced, used only for the order). A kept
+                # unsaved version (.mine.bak) never reached the file: its time is when it was kept.
                 saved = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))
-                items.append((key, {"name": name, "time": saved, "size": st.st_size}))
+                items.append((key, {"name": name, "time": saved, "size": st.st_size, "mine": mine}))
     items.sort(key=lambda kv: kv[0], reverse=True)
     return {"file": display_path(target, root), "backups": [item for _, item in items]}
 
 
-def restore_backup(target: Path, name: object, expected_rev: str | None, root: Path) -> dict:
+def restore_backup(target: Path, name: object, expected_rev: str | None, root: Path, backup: bool = True) -> dict:
     """Write a kept backup back over the document, as a save: the current version is backed up
-    first, and a tab that is behind the file gets 409."""
-    if not isinstance(name, str) or "/" in name or "\\" in name or _backup_key(target, name) is None:
+    first (unless backups are off), and a tab that is behind the file gets 409."""
+    if not isinstance(name, str) or "/" in name or "\\" in name or (
+            _backup_key(target, name) is None and _backup_key(target, name, True) is None):
         raise EditorError(400, "Not a backup of this document")
     if not expected_rev:
         raise EditorError(400, "Missing revision")
@@ -396,21 +413,23 @@ def restore_backup(target: Path, name: object, expected_rev: str | None, root: P
             raise EditorError(422, "The backup is not UTF-8 text") from exc
         if not content.strip():
             raise EditorError(422, "The backup is empty")
-        return {**_save_locked(target, content, None, False, root, expected_rev), "restored": name}
+        return {**_save_locked(target, content, None, False, root, expected_rev, backup), "restored": name}
 
 
 def save_html(target: Path, content: object, expected_mtime_ns: str | None, force: bool, root: Path,
-              expected_rev: str | None = None) -> dict:
-    """Atomically overwrite an existing HTML file, refusing if it changed since load."""
+              expected_rev: str | None = None, backup: bool = True) -> dict:
+    """Atomically overwrite an existing HTML file, refusing if it changed since load.
+
+    ``backup=False`` (the user chose to save without backups) skips the copy in .htmldeck_bak."""
     if not isinstance(content, str) or not content.strip():
         raise EditorError(400, "Content is empty or invalid")
     # The check, backup and replace must be one step, or two tabs can both pass the check.
     with SAVE_LOCK:
-        return _save_locked(target, content, expected_mtime_ns, force, root, expected_rev)
+        return _save_locked(target, content, expected_mtime_ns, force, root, expected_rev, backup)
 
 
 def _save_locked(target: Path, content: str, expected_mtime_ns: str | None, force: bool, root: Path,
-                 expected_rev: str | None = None) -> dict:
+                 expected_rev: str | None = None, backup: bool = True) -> dict:
     if not target.is_file():
         raise EditorError(404, "Target file does not exist (the editor does not create files)")
     # The revision catches a change that kept the mtime (a coarse clock, a copied file); the
@@ -421,7 +440,7 @@ def _save_locked(target: Path, content: str, expected_mtime_ns: str | None, forc
     elif expected_mtime_ns and not force and str(target.stat().st_mtime_ns) != str(expected_mtime_ns):
         raise EditorError(409, "The file was changed outside the editor since it was opened")
 
-    backup = _backup(target, _backup_stamp())
+    kept = _backup(target, _backup_stamp()) if backup else None
     tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     # load_html hands the text over without its BOM: a file that had one keeps it.
     with open(target, "rb") as fh:
@@ -440,12 +459,24 @@ def _save_locked(target: Path, content: str, expected_mtime_ns: str | None, forc
     return {
         "success": True,
         "file": display_path(target, root),
-        "backup": display_path(backup, root),
+        "backup": display_path(kept, root) if kept else None,
         "bytes_written": len(data),
         "mtime_ns": str(target.stat().st_mtime_ns),
         "rev": revision(data),
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def keep_copy(target: Path, content: object, root: Path) -> dict:
+    """Keep the editor's text as a backup of the file, without touching the file itself."""
+    if not isinstance(content, str) or not content.strip():
+        raise EditorError(400, "Content is empty or invalid")
+    if not target.is_file():
+        raise EditorError(404, "Target file does not exist")
+    data = content.encode("utf-8")
+    with SAVE_LOCK:
+        backup = _backup(target, _backup_stamp(), data)
+    return {"success": True, "backup": display_path(backup, root), "bytes_written": len(data)}
 
 
 def export_html(target: Path, content: object, root: Path, fetch_remote: bool) -> dict:
@@ -992,7 +1023,7 @@ class HTMLEditorHandler(http.server.SimpleHTTPRequestHandler):
             return
         route = {"/api/save": self._api_save, "/api/preview": self._api_preview, "/api/notes": self._api_notes_post,
                  "/api/export": self._api_export, "/api/trust": self._api_trust,
-                 "/api/restore": self._api_restore}.get(parsed.path)
+                 "/api/restore": self._api_restore, "/api/keep-copy": self._api_keep_copy}.get(parsed.path)
         if route is None:
             self.send_error(404, "Endpoint not found")
             return
@@ -1145,7 +1176,12 @@ class HTMLEditorHandler(http.server.SimpleHTTPRequestHandler):
         payload = self._read_json()
         target = resolve_html_path(payload.get("path"), self.root, self._allowed_extra())
         return save_html(target, payload.get("content"), payload.get("mtime_ns"), bool(payload.get("force")), self.root,
-                         payload.get("rev"))
+                         payload.get("rev"), payload.get("backup") is not False)
+
+    def _api_keep_copy(self, parsed):
+        payload = self._read_json()
+        target = resolve_html_path(payload.get("path"), self.root, self._allowed_extra())
+        return keep_copy(target, payload.get("content"), self.root)
 
     def _api_backups(self, parsed):
         req_path = urllib.parse.parse_qs(parsed.query).get("path", [None])[0]
@@ -1154,7 +1190,7 @@ class HTMLEditorHandler(http.server.SimpleHTTPRequestHandler):
     def _api_restore(self, parsed):
         payload = self._read_json()
         target = resolve_html_path(payload.get("path"), self.root, self._allowed_extra())
-        return restore_backup(target, payload.get("name"), payload.get("rev"), self.root)
+        return restore_backup(target, payload.get("name"), payload.get("rev"), self.root, payload.get("backup") is not False)
 
     def _api_export(self, parsed):
         payload = self._read_json()

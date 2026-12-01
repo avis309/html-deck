@@ -126,6 +126,46 @@ def test_save_rejects_empty_content(root, content, status):
     assert exc.value.status == status
 
 
+def test_load_reports_the_absolute_path_in_the_os_form(root):
+    target = root / "output/deck/a.html"
+    data = ed.load_html(target, root)
+    assert data["abs_path"] == str(target.resolve()) and os.path.isabs(data["abs_path"])
+    assert data["path"] == "output/deck/a.html"
+
+
+def test_keep_copy_backs_up_the_editor_text_and_leaves_the_file(root):
+    target = root / "output/deck/a.html"
+    res = ed.keep_copy(target, "<p>mine, unsaved</p>", root)
+    assert target.read_text(encoding="utf-8") == "<p>a</p>"
+    kept = target.parent / ed.BACKUP_DIR_NAME / res["backup"].rsplit("/", 1)[-1]
+    assert res["backup"].startswith(f"output/deck/{ed.BACKUP_DIR_NAME}/a.html.")
+    assert kept.read_text(encoding="utf-8") == "<p>mine, unsaved</p>" and kept.name.endswith(".mine.bak")
+    # Later saves rotate their own backups and never push out the kept version.
+    for i in range(ed.BACKUPS_KEPT + 2):
+        ed.save_html(target, f"<p>{i}</p>", None, False, root)
+    assert kept.exists()
+    assert len(list(kept.parent.glob("a.html.*.bak"))) == ed.BACKUPS_KEPT + 1
+    for content in ("", "  ", None):
+        with pytest.raises(ed.EditorError) as exc:
+            ed.keep_copy(target, content, root)
+        assert exc.value.status == 400
+
+
+def test_http_keep_copy_roundtrip(server):
+    body = json.dumps({"path": "output/deck/a.html", "content": "<p>kept</p>"})
+    status, data = _request(server, "POST", "/api/keep-copy", body, {"Content-Type": "application/json"})
+    assert status == 200 and json.loads(data)["backup"].endswith(".bak")
+    hidden = json.dumps({"path": f"output/deck/{ed.BACKUP_DIR_NAME}/x.html", "content": "<p>x</p>"})
+    assert _request(server, "POST", "/api/keep-copy", hidden, {"Content-Type": "application/json"})[0] == 403
+
+
+def test_save_without_backup_writes_no_backup(root):
+    target = root / "output/deck/a.html"
+    res = ed.save_html(target, "<p>b</p>", None, False, root, backup=False)
+    assert target.read_text(encoding="utf-8") == "<p>b</p>" and res["backup"] is None
+    assert not (target.parent / ed.BACKUP_DIR_NAME).exists()
+
+
 def test_save_never_creates_new_files(root):
     with pytest.raises(ed.EditorError) as exc:
         ed.save_html(root / "output/deck/new.html", "<p>x</p>", None, False, root)
@@ -1021,3 +1061,15 @@ def test_restore_refuses_a_backup_that_is_not_a_plain_file(root):
     with pytest.raises(ed.EditorError) as err:
         ed.restore_backup(target, kept["name"], ed.load_html(target, root)["rev"], root)
     assert err.value.status == 422
+
+
+def test_kept_unsaved_version_is_listed_marked_and_restorable(root):
+    target = root / "output/deck/a.html"
+    ed.save_html(target, "<p>saved</p>", None, False, root)
+    kept = ed.keep_copy(target, "<p>mine</p>", root)["backup"].rsplit("/", 1)[-1]
+    listed = {b["name"]: b["mine"] for b in ed.list_backups(target, root)["backups"]}
+    assert listed[kept] is True and list(listed.values()).count(False) == 1
+    rev = ed.load_html(target, root)["rev"]
+    ed.restore_backup(target, kept, rev, root, backup=False)
+    assert target.read_text(encoding="utf-8") == "<p>mine</p>"
+    assert len(ed.list_backups(target, root)["backups"]) == 2   # no backup of the replaced version

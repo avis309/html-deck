@@ -69,6 +69,8 @@ function signedIn(browser) {
   browser.newContext = async (...a) => {
     const ctx = await newContext(...a);
     await ctx.addInitScript(keys => { if (keys[location.origin]) try { localStorage.setItem('htmldeck_session_key', keys[location.origin]); } catch {} }, Object.fromEntries(SESSIONS));
+    // Saves keep backups, as chosen once in the first-save dialog (its own scenario asks it).
+    await ctx.addInitScript(() => { try { localStorage.setItem('htmldeck_backups', '1'); } catch {} });
     return ctx;
   };
   browser.anonymousContext = newContext;
@@ -797,10 +799,13 @@ async function liveSync(browser, url) {
   await s.page.click('#modal-disk [data-act="later"]');
   check('Later: dialog gone, my edits kept, a red reminder in the status bar', !(await s.page.isVisible('#modal-disk')) && (await s.dirty()) && (await s.page.isVisible('#disk-stale')));
   await s.page.click('#disk-stale');
-  const dl = s.page.waitForEvent('download', { timeout: 5000 }).catch(() => null);
+  const dl = s.page.waitForEvent('download', { timeout: 2500 }).catch(() => null);
   await s.page.click('#modal-disk [data-act="reload"]');
   const mine = await dl;
-  check('take the agent version: mine is downloaded first', !!mine && /live\.html$/.test(mine?.suggestedFilename() || ''));
+  const bakDir = path.join(WORK, '.htmldeck_bak');
+  const kept = fs.existsSync(bakDir) && fs.readdirSync(bakDir).filter(n => n.startsWith(f + '.')).some(n => fs.readFileSync(path.join(bakDir, n), 'utf8').includes('UNSAVED'));
+  check('take the agent version: mine is kept as a backup beside the file, nothing downloads', !mine && kept);
+  check('take the agent version: the note names the backup', /\.htmldeck_bak\//.test(await s.page.textContent('#toast')), await s.page.textContent('#toast'));
   check('take the agent version: shown, nothing unsaved, no reminder', (await frameHas('AGENT2')) && !(await frameHas('UNSAVED', 300)) && !(await s.dirty()) && !(await s.page.isVisible('#disk-stale')));
 
   // An agent marks notes in the sidecar: the list follows, the page is not reloaded.
@@ -928,6 +933,38 @@ async function exportSpec(browser, url) {
   check('Save ▾ → HTML: one file with the image embedded, same name, the file on disk untouched',
     dl.suggestedFilename() === 'struct.html' && /src="data:image\/svg\+xml;base64,/.test(single) && !/src="pic\.svg"/.test(single) && disk('struct.html') === original,
     dl.suggestedFilename());
+
+  // Save ▾ → Copy Path to Share: the file's full path on disk, as the OS writes it.
+  await s.page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await s.page.click('#btn-export');
+  await s.page.click('#pop-export [data-x="copy-path"]');
+  const copied = await s.page.evaluate(() => navigator.clipboard.readText()).catch(e => 'ERR ' + e.message);
+  check('Save ▾ → Copy Path: the clipboard holds the absolute path of the file', copied === fs.realpathSync(path.join(WORK, 'struct.html')), copied);
+
+  // Backups: the first save asks once; "save directly" writes no backup and is remembered.
+  const bakDir = path.join(WORK, '.htmldeck_bak');
+  const baks = () => (fs.existsSync(bakDir) ? fs.readdirSync(bakDir) : []).filter(n => n.startsWith('struct.html.')).length;
+  await s.page.evaluate(() => localStorage.removeItem('htmldeck_backups'));
+  const before = baks();
+  await s.typeAtEnd('#c1 h3', ' B1');
+  await s.saveKey();
+  const asked = await s.page.locator('#modal-backup.show').waitFor({ timeout: 3000 }).then(() => true, () => false);
+  await s.page.click('#modal-backup [data-act="direct"]');
+  await s.waitSaved();
+  check('first save asks about backups; "save directly" writes no backup', asked && baks() === before && disk('struct.html').includes(' B1'));
+  await s.typeAtEnd('#c1 h3', ' B2');
+  await s.saveKey();
+  await s.waitSaved();
+  await s.page.click('#btn-export');
+  check('the choice is remembered: no second question, no backup, the menu box unticked',
+    !(await s.page.isVisible('#modal-backup')) && baks() === before && !(await s.page.isChecked('#save-backup')));
+  await s.page.click('#save-backup');
+  await s.page.keyboard.press('Escape');
+  await s.page.mouse.click(5, 400);
+  await s.typeAtEnd('#c1 h3', ' B3');
+  await s.saveKey();
+  await s.waitSaved();
+  check('ticking the box in Save ▾ turns backups back on', baks() === before + 1);
   await s.close();
 
   // PDF: the print copy opens in its own tab and asks to print; one page per slide.

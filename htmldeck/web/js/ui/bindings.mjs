@@ -22,8 +22,9 @@ import { contentForSave } from '../editor/live-document.mjs';
 import { flushRemoval, renderNoteList, renderPins } from './feedback-view.mjs';
 import { clearMulti, deselect, select, showSlide } from '../editor/selection.mjs';
 import { download, save } from '../services/save.mjs';
-import { exportPDF, exportSingleFile, openExportMenu } from '../services/export.mjs';
+import { copyFilePath, exportPDF, exportSingleFile, openExportMenu } from '../services/export.mjs';
 import { openVersionHistory } from '../services/history.mjs';
+import { setBackupPref, syncBackupUI } from '../services/backup-pref.mjs';
 import { fitZoom, layout, setZoom, zoomBy } from './layout.mjs';
 import { layoutPresent, togglePresent } from '../present/controller.mjs';
 import { nextOverflow } from '../features/overflow.mjs';
@@ -106,9 +107,12 @@ export function bindUI() {
     $('#pop-export').classList.remove('show');
     if (btn.dataset.x === 'single') exportSingleFile();
     else if (btn.dataset.x === 'pdf') exportPDF();
+    else if (btn.dataset.x === 'copy-path') copyFilePath();
     else if (btn.dataset.x === 'history') openVersionHistory();
   }));
   try { $('#export-remote').checked = localStorage.getItem('htmldeck_export_remote') !== '0'; } catch { /* storage blocked */ }
+  syncBackupUI();
+  $('#save-backup').addEventListener('change', e => setBackupPref(e.target.checked));
   $('#export-remote').addEventListener('change', e => { try { localStorage.setItem('htmldeck_export_remote', e.target.checked ? '1' : '0'); } catch { /* storage blocked */ } });
   window.addEventListener('click', e => { if (!e.target.closest('#pop-export') && !e.target.closest('#btn-export')) $('#pop-export').classList.remove('show'); });
   $('#btn-present').addEventListener('click', togglePresent);
