@@ -939,7 +939,11 @@ async function exportSpec(browser, url) {
   await s.page.click('#btn-export');
   await s.page.click('#pop-export [data-x="copy-path"]');
   const copied = await s.page.evaluate(() => navigator.clipboard.readText()).catch(e => 'ERR ' + e.message);
-  check('Save ▾ → Copy Path: the clipboard holds the absolute path of the file', copied === fs.realpathSync(path.join(WORK, 'struct.html')), copied);
+  // The long form of the path (Windows' temp folder is given as RUNNER~1 by os.tmpdir(); the
+  // server resolves it), compared without case on Windows, whose paths ignore it.
+  const want = fs.realpathSync.native(path.join(WORK, 'struct.html'));
+  const same = process.platform === 'win32' ? copied.toLowerCase() === want.toLowerCase() : copied === want;
+  check('Save ▾ → Copy Path: the clipboard holds the absolute path of the file', same && path.isAbsolute(copied), `${copied} vs ${want}`);
 
   // Backups: the first save asks once; "save directly" writes no backup and is remembered.
   const bakDir = path.join(WORK, '.htmldeck_bak');
